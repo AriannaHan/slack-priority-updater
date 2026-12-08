@@ -1,10 +1,14 @@
 import os
 import json
-from datetime import date, datetime
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
+
 
 TOKEN = os.environ["SLACK_TOKEN"]
 LIST_ID = os.environ["SLACK_LIST_ID"]
+
+TIMEZONE = "America/Detroit"
 
 
 def slack_api(method, payload):
@@ -29,10 +33,7 @@ def slack_api(method, payload):
     return result
 
 
-# --------------------------------------------------
-# 1. Read the Slack List
-# --------------------------------------------------
-
+# 1. Read Slack List
 data = slack_api(
     "slackLists.items.list",
     {
@@ -44,174 +45,182 @@ data = slack_api(
 
 items = data.get("items", [])
 
-list_object = data.get("list", {})
-metadata = list_object.get("list_metadata", {})
-schema = metadata.get("schema", [])
+list_data = data.get("list", {})
+list_metadata = list_data.get("list_metadata", {})
+schema = list_metadata.get("schema", [])
 
-if not schema:
+
+# 2. Find columns by their exact names
+def find_column(column_name):
+    for column in schema:
+        name = column.get("name", "").strip().lower()
+
+        if name == column_name.strip().lower():
+            return column
+
     raise RuntimeError(
-        "Could not read List schema. "
-        "Check that the token has access to this List."
+        f"Could not find column: {column_name}"
     )
 
 
-# --------------------------------------------------
-# 2. Find Due Date / Priority / Completed columns
-# --------------------------------------------------
-
-due_column = None
-priority_column = None
-completed_column = None
-
-for column in schema:
-    name = column.get("name", "").strip().lower()
-    column_type = column.get("type", "")
-
-    if (
-        name == "due date"
-        or column_type in ("todo_due_date", "due_date")
-    ):
-        due_column = column
-
-if name == "priority level":
-    priority_column = column
-    
-    if (
-        name == "completed"
-        or column_type == "todo_completed"
-    ):
-        completed_column = column
+due_column = find_column("Due Date")
+priority_column = find_column("Priority Level")
+status_column = find_column("Status")
 
 
-if not due_column:
-    raise RuntimeError("Could not find a Due Date column.")
+# 3. Read Select options
+def get_select_options(column):
+    options = {}
 
-if not priority_column:
-    raise RuntimeError(
-    "Could not find the Priority Level column."
-)
+    choices = (
+        column
+        .get("options", {})
+        .get("choices", [])
+    )
 
+    for choice in choices:
+        label = choice.get("label", "").strip().lower()
+        value = choice.get("value")
 
-# --------------------------------------------------
-# 3. Find P0 / P1 / P2 option values
-# --------------------------------------------------
+        if label and value:
+            options[label] = value
 
-choices = priority_column.get("options", {}).get("choices", [])
-
-priority_options = {}
-
-for choice in choices:
-    label = choice.get("label", "").strip().upper()
-    value = choice.get("value")
-
-    if label in ("P0", "P1", "P2"):
-        priority_options[label] = value
+    return options
 
 
-for required in ("P0", "P1", "P2"):
-    if required not in priority_options:
+priority_options = get_select_options(priority_column)
+status_options = get_select_options(status_column)
+
+
+# Make sure these options exist
+for required_priority in ["p0", "p1", "p2"]:
+    if required_priority not in priority_options:
         raise RuntimeError(
-            f"Priority field is missing option {required}."
+            f"Priority Level is missing option: {required_priority.upper()}"
         )
 
 
-due_column_id = due_column["id"]
-priority_column_id = priority_column["id"]
-
-completed_column_id = (
-    completed_column["id"]
-    if completed_column
-    else None
-)
+if "completed" not in status_options:
+    raise RuntimeError(
+        "Status is missing the Completed option."
+    )
 
 
-# --------------------------------------------------
-# 4. Calculate priority for every active item
-# --------------------------------------------------
+P0 = priority_options["p0"]
+P1 = priority_options["p1"]
+P2 = priority_options["p2"]
 
-today = date.today()
+COMPLETED = status_options["completed"]
+
+
+# 4. Today's date
+today = datetime.now(
+    ZoneInfo(TIMEZONE)
+).date()
+
 
 updates = []
 
+
+# 5. Check every List item
 for item in items:
 
-    fields = {
-        field.get("column_id"): field
-        for field in item.get("fields", [])
-        if field.get("column_id")
-    }
+    fields = {}
 
-    # Skip completed items
-    if completed_column_id:
-        completed_field = fields.get(completed_column_id)
+    for field in item.get("fields", []):
+        column_id = field.get("column_id")
 
-        if completed_field:
-            checkbox = completed_field.get("checkbox", [])
+        if column_id:
+            fields[column_id] = field
 
-            if checkbox and checkbox[0] is True:
-                continue
 
-            if completed_field.get("value") is True:
-                continue
+    # -------------------------
+    # Check Status
+    # -------------------------
 
-    # Find Due Date
-    due_field = fields.get(due_column_id)
+    status_field = fields.get(status_column["id"])
+
+    if status_field:
+        current_status = status_field.get("select", [])
+
+        # If Completed, do nothing
+        if COMPLETED in current_status:
+            continue
+
+
+    # -------------------------
+    # Check Due Date
+    # -------------------------
+
+    due_field = fields.get(due_column["id"])
 
     if not due_field:
         continue
 
-    dates = due_field.get("date", [])
+    due_dates = due_field.get("date", [])
 
-    if not dates:
+    if not due_dates:
         continue
 
+
     due_date = datetime.strptime(
-        dates[0],
+        due_dates[0],
         "%Y-%m-%d"
     ).date()
 
+
     days_left = (due_date - today).days
 
-    # Priority rules
+
+    # -------------------------
+    # Calculate Priority
+    # -------------------------
+
     if days_left <= 3:
-        target_label = "P0"
+        target_priority = P0
 
     elif days_left <= 7:
-        target_label = "P1"
+        target_priority = P1
 
     else:
-        target_label = "P2"
+        target_priority = P2
 
-    target_value = priority_options[target_label]
 
-    # Avoid unnecessary updates
-    current_field = fields.get(priority_column_id)
-    current_values = (
-        current_field.get("select", [])
-        if current_field
-        else []
-    )
+    # -------------------------
+    # Check current Priority
+    # -------------------------
 
-    if current_values == [target_value]:
+    priority_field = fields.get(priority_column["id"])
+
+    if priority_field:
+        current_priority = priority_field.get(
+            "select",
+            []
+        )
+    else:
+        current_priority = []
+
+
+    # Already correct → skip
+    if current_priority == [target_priority]:
         continue
 
+
+    # Add to update list
     updates.append(
         {
             "row_id": item["id"],
-            "column_id": priority_column_id,
-            "select": [target_value],
+            "column_id": priority_column["id"],
+            "select": [target_priority],
         }
     )
 
 
-# --------------------------------------------------
-# 5. Update Slack
-# Slack accepts max 100 cells per request
-# --------------------------------------------------
+# 6. Update Slack
+# Slack allows max 100 cells per request
+for i in range(0, len(updates), 100):
 
-for index in range(0, len(updates), 100):
-
-    batch = updates[index:index + 100]
+    batch = updates[i:i + 100]
 
     slack_api(
         "slackLists.items.update",
@@ -223,6 +232,5 @@ for index in range(0, len(updates), 100):
 
 
 print(
-    f"Finished. Updated {len(updates)} "
-    f"priority field(s)."
+    f"Success. Updated {len(updates)} item(s)."
 )
