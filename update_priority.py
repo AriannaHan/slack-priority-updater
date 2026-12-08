@@ -73,9 +73,9 @@ for column in schema:
     ):
         due_column = column
 
-    if name == "priority":
-        priority_column = column
-
+if name == "priority level":
+    priority_column = column
+    
     if (
         name == "completed"
         or column_type == "todo_completed"
@@ -88,9 +88,8 @@ if not due_column:
 
 if not priority_column:
     raise RuntimeError(
-        "Could not find a Priority column. "
-        "Create a single-select field named exactly 'Priority'."
-    )
+    "Could not find the Priority Level column."
+)
 
 
 # --------------------------------------------------
